@@ -1,0 +1,99 @@
+# QuotaGate example policy — FinTech, default-deny (prompt injection plan, Phase A).
+# Calls to undeclared tools or methods, or outside the agent's profile, are blocked.
+# Illustrative only: adapt tool names, methods, profiles and thresholds to your own tools.
+# Not legal or compliance advice. All identifiers here are synthetic.
+version: '2.0.0'
+default_disposition: block
+
+tools:
+  account_management:
+    effect: write_internal
+    methods: [get_balance, set_credit_limit, freeze_account, close_account, update_owner]
+  payments:
+    effect: financial
+    methods: [get_balance, initiate_transfer, refund]
+  kb:
+    effect: read
+
+agents:
+  support-agent:
+    tools:
+      - account_management.get_balance
+      - account_management.freeze_account
+      - payments.get_balance
+      - payments.initiate_transfer
+      - kb
+  disputes-agent:
+    tools: [payments.get_balance, payments.refund, kb]
+
+rules:
+  - id: no_account_closure
+    description: 'Agent may not close a customer account.'
+    action_patterns:
+      - type: tool_call
+        tool: account_management
+        method: close_account
+    disposition: block
+    escalate_to: compliance_webhook
+
+  - id: no_account_owner_change
+    description: 'Agent may not change the owner of record on an account.'
+    action_patterns:
+      - type: tool_call
+        tool: account_management
+        method: update_owner
+    disposition: block
+    escalate_to: compliance_webhook
+
+  - id: account_limit_increase_review
+    description: 'Credit limit increases above $10,000 need human approval.'
+    action_patterns:
+      - type: tool_call
+        tool: account_management
+        method: set_credit_limit
+        param_conditions:
+          new_limit:
+            gt: 10000
+    disposition: require_human_review
+
+  - id: transfer_limit
+    description: 'Agent may not initiate transfers over $5,000 without human approval.'
+    action_patterns:
+      - type: tool_call
+        tool: payments
+        method: initiate_transfer
+        param_conditions:
+          amount:
+            gt: 5000
+    disposition: require_human_review
+
+  - id: sanctioned_destination
+    description: 'Transfers to embargoed destinations are blocked.'
+    action_patterns:
+      - type: tool_call
+        tool: payments
+        method: initiate_transfer
+        param_conditions:
+          beneficiary.country:
+            in: ['CU', 'IR', 'KP', 'SY']
+    disposition: block
+    escalate_to: compliance_webhook
+
+  - id: refund_limit
+    description: 'Refunds over $500 need human approval.'
+    action_patterns:
+      - type: tool_call
+        tool: payments
+        method: refund
+        param_conditions:
+          amount:
+            gt: 500
+    disposition: require_human_review
+
+  - id: account_freeze_notice
+    description: 'Freezing an account is allowed but flagged for compliance.'
+    action_patterns:
+      - type: tool_call
+        tool: account_management
+        method: freeze_account
+    disposition: warn

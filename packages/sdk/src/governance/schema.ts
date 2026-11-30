@@ -7,9 +7,14 @@ import { PolicyFileError } from './errors.js';
 import { canonicalJson, sha256Hex } from './hash.js';
 import type {
   ActionPattern,
+  AgentProfile,
+  DefaultDisposition,
   LoadedPolicy,
   ParamCondition,
   PolicyDocument,
+  PolicyLintFinding,
+  ToolDeclaration,
+  ToolEffect,
   ToolRule,
 } from './types.js';
 
@@ -19,6 +24,11 @@ const MAX_PATH_SEGMENTS = 16;
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor']);
 const RULE_ID = /^[a-z][a-z0-9_]{0,63}$/;
 const DISPOSITIONS = new Set(['block', 'warn', 'require_human_review']);
+const DEFAULT_DISPOSITIONS = new Set(['pass', 'warn', 'require_human_review', 'block']);
+const EFFECTS = new Set(['read', 'read_sensitive', 'write_internal', 'external_send', 'financial']);
+/** Anthropic tool names: letters, digits, `_` and `-`, at most 64 characters. No dots. */
+const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+const AGENT_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
 const OPERATORS = new Set([
   'eq',
   'ne',
@@ -134,7 +144,42 @@ export function parsePolicySource(
     policyHash: sha256Hex(bytes),
     canonicalHash: sha256Hex(canonicalJson(document)),
     policyVersion: versionOverride || document.version,
+    lint: lintPolicy(document),
   };
+}
+
+/** Load-time checks that do not stop the policy from loading (WP2). */
+export function lintPolicy(doc: PolicyDocument): PolicyLintFinding[] {
+  const out: PolicyLintFinding[] = [];
+  const ruled = new Set<string>();
+  for (const rule of doc.rules) for (const p of rule.action_patterns) ruled.add(p.tool);
+  for (const [name, decl] of Object.entries(doc.tools ?? {})) {
+    const highImpact = decl.effect === 'financial' || decl.effect === 'external_send';
+    if (highImpact && !ruled.has(name) && !ruled.has('*')) {
+      out.push({ code: 'high_impact_tool_without_rule', field: `tools.${name}` });
+    }
+  }
+  if (doc.tools) {
+    for (const [agent, profile] of Object.entries(doc.agents ?? {})) {
+      profile.tools.forEach((entry, i) => {
+        const [tool, method] = splitProfileEntry(entry);
+        const decl = doc.tools?.[tool];
+        const declared =
+          decl !== undefined &&
+          (method === null || decl.methods === undefined || decl.methods.includes(method));
+        if (!declared) {
+          out.push({ code: 'profile_tool_not_declared', field: `agents.${agent}.tools[${i}]` });
+        }
+      });
+    }
+  }
+  return out;
+}
+
+/** `payments.initiate_transfer` -> [`payments`, `initiate_transfer`]; `payments` -> [`payments`, null]. */
+export function splitProfileEntry(entry: string): [string, string | null] {
+  const dot = entry.indexOf('.');
+  return dot < 0 ? [entry, null] : [entry.slice(0, dot), entry.slice(dot + 1)];
 }
 
 class Validator {
@@ -145,7 +190,11 @@ class Validator {
   ) {}
 
   document(raw: unknown): PolicyDocument {
-    const root = this.object(raw, [], ['version', 'rules', 'request_rules']);
+    const root = this.object(
+      raw,
+      [],
+      ['version', 'rules', 'request_rules', 'default_disposition', 'tools', 'agents'],
+    );
     const version = root.version;
     if (typeof version !== 'string' && typeof version !== 'number') {
       this.fail(['version'], 'missing_field', 'required string');
@@ -175,9 +224,99 @@ class Validator {
     if (rules.length === 0 && !requestRules?.length) {
       this.fail(['rules'], 'missing_field', 'at least one rule is required');
     }
-    return requestRules
+    const out: PolicyDocument = requestRules
       ? { version: versionStr, rules, request_rules: requestRules }
       : { version: versionStr, rules };
+    if (root.default_disposition !== undefined) {
+      const d = root.default_disposition;
+      if (typeof d !== 'string' || !DEFAULT_DISPOSITIONS.has(d)) {
+        this.fail(
+          ['default_disposition'],
+          'invalid_value',
+          'must be pass, warn, require_human_review or block',
+        );
+      }
+      out.default_disposition = d as DefaultDisposition;
+    }
+    if (root.tools !== undefined) out.tools = this.tools(root.tools);
+    if (root.agents !== undefined) out.agents = this.agents(root.agents);
+    return out;
+  }
+
+  private tools(raw: unknown): Record<string, ToolDeclaration> {
+    const map = this.object(raw, ['tools'], null);
+    const out: Record<string, ToolDeclaration> = Object.create(null) as Record<
+      string,
+      ToolDeclaration
+    >;
+    for (const name of Object.keys(map)) {
+      const path: Path = ['tools', name];
+      if (!TOOL_NAME.test(name) || FORBIDDEN_SEGMENTS.has(name)) {
+        this.fail(path, 'invalid_tool_name', 'tool name must match [A-Za-z0-9_-]{1,64}', true);
+      }
+      const t =
+        map[name] === null
+          ? {}
+          : this.object(map[name], path, ['effect', 'methods', 'method_field']);
+      const decl: ToolDeclaration = {};
+      if (t.effect !== undefined) {
+        if (typeof t.effect !== 'string' || !EFFECTS.has(t.effect)) {
+          this.fail(
+            [...path, 'effect'],
+            'invalid_value',
+            `must be one of ${[...EFFECTS].join(', ')}`,
+          );
+        }
+        decl.effect = t.effect as ToolEffect;
+      }
+      if (t.methods !== undefined) {
+        const m = t.methods;
+        if (
+          !Array.isArray(m) ||
+          m.length === 0 ||
+          !m.every((x) => typeof x === 'string' && x.length > 0 && x.length <= 200)
+        ) {
+          this.fail(
+            [...path, 'methods'],
+            'invalid_type',
+            'must be a non-empty list of method names',
+          );
+        }
+        decl.methods = [...new Set(m as string[])];
+      }
+      if (t.method_field !== undefined) {
+        if (typeof t.method_field !== 'string' || !parseDotPath(t.method_field)) {
+          this.fail([...path, 'method_field'], 'invalid_path', 'must be a safe dot path');
+        }
+        decl.method_field = t.method_field;
+      }
+      out[name] = decl;
+    }
+    return out;
+  }
+
+  private agents(raw: unknown): Record<string, AgentProfile> {
+    const map = this.object(raw, ['agents'], null);
+    const out: Record<string, AgentProfile> = Object.create(null) as Record<string, AgentProfile>;
+    for (const id of Object.keys(map)) {
+      const path: Path = ['agents', id];
+      if (!AGENT_ID.test(id) || FORBIDDEN_SEGMENTS.has(id)) {
+        this.fail(path, 'invalid_agent_id', 'agent id must match [A-Za-z0-9_.:-]{1,200}', true);
+      }
+      const a = this.object(map[id], path, ['tools']);
+      const tools = a.tools;
+      if (!Array.isArray(tools)) {
+        this.fail([...path, 'tools'], 'invalid_type', 'must be a list of tool or tool.method');
+      }
+      tools.forEach((entry, i) => {
+        const [tool, method] = typeof entry === 'string' ? splitProfileEntry(entry) : ['', null];
+        if (!TOOL_NAME.test(tool) || method === '') {
+          this.fail([...path, 'tools', i], 'invalid_value', 'must be tool or tool.method');
+        }
+      });
+      out[id] = { tools: [...new Set(tools as string[])] };
+    }
+    return out;
   }
 
   private rule(raw: unknown, path: Path): ToolRule {

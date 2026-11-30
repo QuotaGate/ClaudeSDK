@@ -55,6 +55,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
+    "eval:pi": "vitest run test/pi-eval",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
     "prepublishOnly": "npm run build",

@@ -1,12 +1,28 @@
 import { isRecord } from '../internal/util.js';
-import { parseDotPath } from './schema.js';
+import { parseDotPath, splitProfileEntry } from './schema.js';
 import type {
   ActionPattern,
+  AgentProfile,
+  DefaultDisposition,
   ParamCondition,
+  ToolDeclaration,
   ToolDisposition,
   ToolEvaluation,
+  ToolReasonCode,
   ToolRule,
 } from './types.js';
+
+/** Scope settings from the policy file (WP2). All optional; defaults keep v1 behaviour. */
+export interface ToolScope {
+  defaultDisposition?: DefaultDisposition;
+  tools?: Record<string, ToolDeclaration>;
+  agents?: Record<string, AgentProfile>;
+}
+
+export interface EvaluateContext {
+  /** Agent making the call; selects its profile when `agents` is set. */
+  agentId?: string | null;
+}
 
 type Match = 'match' | 'no_match' | 'unevaluable';
 
@@ -52,7 +68,17 @@ export class ToolPolicyEvaluator {
   /** Method names declared anywhere in the policy; only these are reported on events. */
   private readonly knownMethods = new Map<string, Set<string>>();
 
-  constructor(private readonly rules: readonly ToolRule[]) {
+  constructor(
+    private readonly rules: readonly ToolRule[],
+    private readonly scope: ToolScope = {},
+  ) {
+    for (const [, decl] of Object.entries(scope.tools ?? {})) {
+      if (!decl.methods) continue;
+      const field = decl.method_field ?? 'method';
+      let set = this.knownMethods.get(field);
+      if (!set) this.knownMethods.set(field, (set = new Set()));
+      for (const m of decl.methods) set.add(m);
+    }
     for (const rule of rules) {
       for (const p of rule.action_patterns) {
         if (p.method === undefined) continue;
@@ -64,12 +90,12 @@ export class ToolPolicyEvaluator {
     }
   }
 
-  evaluate(toolName: string, input: unknown): ToolEvaluation {
+  evaluate(toolName: string, input: unknown, ctx: EvaluateContext = {}): ToolEvaluation {
     const started = performance.now();
     let best: {
       disposition: ToolDisposition;
       rule: ToolRule | null;
-      reason: ToolEvaluation['reasonCode'];
+      reason: ToolReasonCode;
     } = {
       disposition: 'pass',
       rule: null,
@@ -93,6 +119,14 @@ export class ToolPolicyEvaluator {
             rule,
             reason: m === 'unevaluable' ? 'condition_not_evaluable' : 'rule_matched',
           };
+        }
+      }
+      const fallback = this.scope.defaultDisposition ?? 'pass';
+      if (fallback !== 'pass') {
+        const outside = this.outOfScope(toolName, input, ctx.agentId ?? null, matched.length > 0);
+        const d: ToolDisposition = fallback === 'require_human_review' ? 'escalated' : fallback;
+        if (outside && RANK[d] > RANK[best.disposition]) {
+          best = { disposition: d, rule: null, reason: outside };
         }
       }
     } catch {
@@ -124,6 +158,59 @@ export class ToolPolicyEvaluator {
       if (typeof v === 'string' && names.has(v)) return v;
     }
     return null;
+  }
+
+  /**
+   * Why a call is outside the policy's scope, or null when it is inside.
+   * - With `tools`: the tool (and method, if methods are listed) must be declared.
+   * - Without `tools`: a call is in scope only when at least one rule matched it.
+   * - With `agents`: the calling agent must have a profile that lists the tool or method.
+   */
+  private outOfScope(
+    toolName: string,
+    input: unknown,
+    agentId: string | null,
+    anyRuleMatched: boolean,
+  ): ToolReasonCode | null {
+    const { tools, agents } = this.scope;
+    if (tools) {
+      if (!this.declared(toolName, input, null)) return 'tool_not_declared';
+    } else if (!anyRuleMatched) {
+      return 'tool_not_declared';
+    }
+    if (agents) {
+      const profile =
+        agentId !== null && Object.prototype.hasOwnProperty.call(agents, agentId)
+          ? agents[agentId]
+          : undefined;
+      if (!profile) return 'agent_profile_missing';
+      if (!this.declared(toolName, input, profile)) return 'tool_not_in_agent_profile';
+    }
+    return null;
+  }
+
+  /** True when the call is listed in `tools` (profile null) or in the given agent profile. */
+  private declared(toolName: string, input: unknown, profile: AgentProfile | null): boolean {
+    const decl = this.scope.tools?.[toolName];
+    const methodOf = (): string | null => {
+      const v = readPath(input, decl?.method_field ?? 'method');
+      return typeof v === 'string' ? v : null;
+    };
+    if (!profile) {
+      if (!decl || !Object.prototype.hasOwnProperty.call(this.scope.tools, toolName)) return false;
+      if (!decl.methods) return true;
+      const m = methodOf();
+      return m !== null && decl.methods.includes(m);
+    }
+    let method: string | null | undefined;
+    for (const entry of profile.tools) {
+      const [tool, m] = splitProfileEntry(entry);
+      if (tool !== toolName) continue;
+      if (m === null) return true;
+      if (method === undefined) method = methodOf();
+      if (method === m) return true;
+    }
+    return false;
   }
 
   private matchRule(rule: ToolRule, toolName: string, input: unknown): Match {

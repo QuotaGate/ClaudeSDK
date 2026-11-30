@@ -15,6 +15,10 @@ This guide covers policy files, tool-call guards, audit events and violation web
 - **Change attribution is customer-asserted.** `policyChangeContext.author` and `commit`
   are recorded as given and are not verified.
 - **Rate limits are per process.** This is unchanged from the existing request rules.
+- **Tool scope is opt-in.** `default_disposition` defaults to `pass`. Undeclared tools and
+  methods still run unless you set a stricter default.
+- **These are deterministic checks.** They limit what a guarded tool can do. They do not
+  detect or stop prompt injection in model text.
 
 ## Quick start
 
@@ -93,11 +97,45 @@ The loader rejects all of the following:
 Each error names the file, line, column and field. Error messages never quote file
 contents.
 
+### Tool scope: `default_disposition`, `tools` and `agents`
+
+These optional fields limit which tools and methods an agent may call. A policy without
+them behaves exactly as before. See `examples/policies/fintech-default-deny.yaml`.
+
+```yaml
+version: '2.0.0'
+default_disposition: block # pass (default) | warn | require_human_review | block
+tools: # declared tools; when present, this is the list of known calls
+  payments:
+    effect: financial # read | read_sensitive | write_internal | external_send | financial
+    methods: [get_balance, initiate_transfer] # omit to allow every method
+    # method_field: op.name                    # default: method
+  kb: # no settings: every method is known
+agents: # optional per-agent profiles, keyed by agentId
+  support-agent:
+    tools: [payments.get_balance, payments.initiate_transfer, kb]
+```
+
+A call gets the default disposition in these cases:
+
+- `tools` is set and the tool, or its method, is not declared (`tool_not_declared`).
+- `tools` is not set and no rule matched the call (`tool_not_declared`).
+- `agents` is set and the calling agent has no profile (`agent_profile_missing`).
+- The agent's profile does not list the tool or method (`tool_not_in_agent_profile`).
+
+The agent is `context.agentId` if given, else the `agentId` init option. The default
+combines with rule results by the usual strictest-wins order. With
+`require_human_review`, the call goes to `onHumanReview` with that reason code.
+
+The loader adds lint findings for two cases. One is a `financial` or `external_send` tool
+with no rule. The other is a profile entry that is not declared in `tools`. Findings are
+logged at `init()` and returned in `policy.lint`. They do not stop the policy from loading.
+
 ## How tool calls are evaluated
 
 | Situation                                                                            | Result                                                        |
 | ------------------------------------------------------------------------------------ | ------------------------------------------------------------- |
-| No rule matches                                                                      | `pass`: the tool runs                                         |
+| No rule matches                                                                      | `pass` (or the `default_disposition`, see Tool scope)         |
 | A `warn` rule matches                                                                | `warn`: the tool runs and a webhook is sent                   |
 | A `block` rule matches                                                               | `block`: the tool does not run                                |
 | A `require_human_review` rule matches                                                | `escalated`: runs only if `onHumanReview` returns `'approve'` |
@@ -117,12 +155,37 @@ When several rules match, the strictest result wins, in this order: `block`,
 Dot paths read only the object's own properties on plain objects. They never follow the
 prototype chain and never index into arrays.
 
+### Bound approvals and frozen inputs
+
+`guardTool` makes a deep, frozen copy of the input before it evaluates anything. The
+policy, the reviewer and the executor all see that same copy. Changing the caller's
+object afterwards has no effect on what runs. This is always on.
+
+- The executor receives the frozen copy. Executors that modify their input must copy it.
+- Inputs must be JSON-like: plain objects, arrays, strings, numbers, booleans, null and
+  Dates. Functions, class instances, Maps, Sets, cycles, or nesting over 64 levels give
+  `error_blocked` with reason `input_not_copyable`.
+- Each property is read once, so a getter cannot show one value to the policy and another
+  to the executor.
+
+The review request carries `input` (the frozen copy), `inputHash` (SHA-256 of its
+canonical JSON), `expiresAt`, `policyHash` and `reasonCode`. `inputHash` stays in your
+process and is never put in events. A reviewer may answer `'approve'`, `'deny'`, or
+`{ decision, inputHash }`. The object form is denied when the hash does not match.
+
+Before the tool runs, the guard re-hashes the copy and evaluates it again. A different
+result denies the call with `error_blocked` and reason `approval_binding_failed`. The
+`review_resolved` event records `binding_result`: `bound`, `hash_mismatch`,
+`reevaluation_changed` or `not_approved`.
+
 The human-review call is denied in these cases:
 
 - no reviewer is configured
 - the reviewer throws an error
-- the reviewer returns anything other than `'approve'`
-- the reviewer exceeds `humanReviewTimeoutMs`
+- the reviewer returns anything other than `'approve'` or an approving object with the
+  matching hash
+- the reviewer exceeds `humanReviewTimeoutMs`, or answers after `expiresAt` (`expired`).
+  This includes a synchronous reviewer that blocks past the deadline.
 
 ## Audit events (metadata only)
 
