@@ -44,10 +44,40 @@ export interface ToolRule {
   escalate_to?: 'compliance_webhook';
 }
 
+/** What a tool can do. Used by the load-time linter (WP2). */
+export type ToolEffect =
+  'read' | 'read_sensitive' | 'write_internal' | 'external_send' | 'financial';
+
+/** Disposition for a call outside the declared tools or the agent's profile. */
+export type DefaultDisposition = 'pass' | 'warn' | 'require_human_review' | 'block';
+
+/** A declared tool. A call to a declared tool and method is "known". */
+export interface ToolDeclaration {
+  effect?: ToolEffect;
+  /** Allowed method names. Omit to allow every method of this tool. */
+  methods?: string[];
+  /** Dot path of the input field that carries the method. Default `method`. */
+  method_field?: string;
+}
+
+/** Tools an agent may call: `tool` (any method) or `tool.method`. */
+export interface AgentProfile {
+  tools: string[];
+}
+
 /** Validated contents of a policy file. */
 export interface PolicyDocument {
   version: string;
   rules: ToolRule[];
+  /**
+   * Applied to calls outside `tools` or outside the calling agent's profile. Default `pass`
+   * (decision PI-2). With no `tools` section, a call is outside scope when no rule matched it.
+   */
+  default_disposition?: DefaultDisposition;
+  /** Declared tools. When present, it is the list of known tools and methods. */
+  tools?: Record<string, ToolDeclaration>;
+  /** Per-agent tool profiles, keyed by agent id. */
+  agents?: Record<string, AgentProfile>;
   /** Existing request-level rules (token_budget, cost_budget, ...), evaluated before Claude calls. */
   request_rules?: PolicyRule[];
 }
@@ -63,6 +93,14 @@ export interface LoadedPolicy {
   canonicalHash: string;
   /** `policyVersion` option if set, else the file's `version` field. */
   policyVersion: string;
+  /** Load-time lint findings. They do not stop the policy from loading. */
+  lint: PolicyLintFinding[];
+}
+
+export interface PolicyLintFinding {
+  code: 'high_impact_tool_without_rule' | 'profile_tool_not_declared';
+  /** Policy field the finding refers to, for example `tools.payments`. */
+  field: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -77,6 +115,22 @@ export interface LoadedPolicy {
  */
 export type ToolDisposition = 'pass' | 'warn' | 'block' | 'escalated' | 'error_blocked';
 
+export type ToolReasonCode =
+  | 'no_rule_matched'
+  | 'rule_matched'
+  | 'condition_not_evaluable'
+  | 'evaluator_error'
+  /** Default disposition: the tool or method is not declared in `tools`. */
+  | 'tool_not_declared'
+  /** Default disposition: the agent's profile does not list this tool or method. */
+  | 'tool_not_in_agent_profile'
+  /** Default disposition: `agents` is set but the calling agent has no profile. */
+  | 'agent_profile_missing'
+  /** guardTool: the input could not be copied safely (functions, class instances, cycles). */
+  | 'input_not_copyable'
+  /** guardTool: the approved action no longer matched at execution time. */
+  | 'approval_binding_failed';
+
 export interface ToolEvaluation {
   disposition: ToolDisposition;
   /** The rule that decided the disposition; null on pass. */
@@ -84,7 +138,7 @@ export interface ToolEvaluation {
   /** Every rule that matched or could not be evaluated. */
   matchedRuleIds: string[];
   /** Machine-readable reason code; never contains input values. */
-  reasonCode: 'no_rule_matched' | 'rule_matched' | 'condition_not_evaluable' | 'evaluator_error';
+  reasonCode: ToolReasonCode;
   /** Method name, only when it equals a method declared in the policy (otherwise null). */
   toolMethod: string | null;
   /** escalate_to of the deciding rule, if any. */
@@ -136,7 +190,13 @@ export interface AuditEvent {
   /** policy_load_failed only. */
   error_code?: string | null;
   /** review_resolved only. */
-  review_outcome?: 'approved' | 'denied' | 'error' | 'timeout' | 'no_reviewer';
+  review_outcome?: 'approved' | 'denied' | 'error' | 'timeout' | 'expired' | 'no_reviewer';
+  /**
+   * review_resolved only. `bound`: the approved input was what ran. `hash_mismatch`: the
+   * reviewer approved a different input hash. `reevaluation_changed`: the re-check before
+   * execution gave a different result. `not_approved`: the review did not approve.
+   */
+  binding_result?: 'bound' | 'hash_mismatch' | 'reevaluation_changed' | 'not_approved';
   /** review_resolved / webhook_delivery: the event this one refers to. */
   related_event_id?: string | null;
   /** webhook_delivery only. */
@@ -173,15 +233,28 @@ export interface HumanReviewRequest {
   toolMethod: string | null;
   paramNames: string[];
   /**
-   * The tool input, for the customer's own reviewer. It stays in-process: QuotaGate never
-   * puts it in audit events, webhooks, spans or logs.
+   * A deep, frozen copy of the tool input. This exact copy is what runs if approved. It stays
+   * in-process: QuotaGate never puts it in audit events, webhooks, spans or logs.
    */
   input: unknown;
+  /** SHA-256 (hex) of the canonical JSON of `input`. In-process only; never emitted. */
+  inputHash: string;
+  /** Approvals that resolve after this time are denied. Null when no review timeout is set. */
+  expiresAt: string | null;
+  /** Hash of the active policy file. */
+  policyHash: string;
+  /** Machine-readable reason for the review, for example `rule_matched` or `tool_not_declared`. */
+  reasonCode: ToolReasonCode;
   sessionId: string | null;
   agentId: string | null;
 }
 
-export type HumanReviewDecision = 'approve' | 'deny';
+/**
+ * `'approve'` approves the frozen input shown in the request. The object form also checks
+ * the hash: an approval for any other hash is denied. Anything else denies.
+ */
+export type HumanReviewDecision =
+  'approve' | 'deny' | { decision: 'approve' | 'deny'; inputHash: string };
 
 export interface PolicyChangeContext {
   /** Customer-asserted author of the policy change (recorded as-is, not verified). */
@@ -193,7 +266,7 @@ export interface PolicyChangeContext {
 export interface ToolGuardContext {
   /** Session (trace) id recorded on the audit event. */
   sessionId?: string;
-  /** Overrides the default agentId for this call. */
+  /** Overrides the default agentId for this call. Also selects the agent's tool profile. */
   agentId?: string;
 }
 

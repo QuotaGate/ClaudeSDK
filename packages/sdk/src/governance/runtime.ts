@@ -3,7 +3,8 @@ import { isRecord, isThenable, type Logger } from '../internal/util.js';
 import { SDK_VERSION } from '../version.js';
 import { ToolCallDeniedError } from './errors.js';
 import { ToolPolicyEvaluator } from './evaluator.js';
-import { canonicalJson, hmacSha256Hex, uuidv7 } from './hash.js';
+import { canonicalJson, hmacSha256Hex, sha256Hex, uuidv7 } from './hash.js';
+import { frozenCopy } from './freeze.js';
 import type {
   AuditEvent,
   HumanReviewDecision,
@@ -40,7 +41,12 @@ export class Governance {
 
   constructor(private readonly opts: GovernanceOptions) {
     this.policy = opts.policy;
-    this.evaluator = new ToolPolicyEvaluator(opts.policy.document.rules);
+    const doc = opts.policy.document;
+    this.evaluator = new ToolPolicyEvaluator(doc.rules, {
+      defaultDisposition: doc.default_disposition,
+      tools: doc.tools,
+      agents: doc.agents,
+    });
   }
 
   get webhook(): WebhookDispatcher | undefined {
@@ -68,8 +74,9 @@ export class Governance {
   }
 
   /** Evaluates one tool call without running anything. */
-  evaluate(toolName: string, input: unknown): ToolEvaluation {
-    return this.evaluator.evaluate(toolName, input);
+  evaluate(toolName: string, input: unknown, context: ToolGuardContext = {}): ToolEvaluation {
+    const agentId = clip(context.agentId, MAX_ID_LENGTH) ?? this.opts.agentId ?? null;
+    return this.evaluator.evaluate(toolName, input, { agentId });
   }
 
   guardTool<I, R>(
@@ -83,18 +90,35 @@ export class Governance {
     return async (input: I, context?: ToolGuardContext): Promise<Awaited<R>> => {
       const sessionId = clip(context?.sessionId, MAX_ID_LENGTH);
       const agentId = clip(context?.agentId, MAX_ID_LENGTH) ?? this.opts.agentId ?? null;
-      const evaluation = this.evaluator.evaluate(toolName, input);
-      const event = this.toolEvent(toolName, input, evaluation, sessionId, agentId);
+      // WP1 (always on, decision PI-8): evaluate, review and run one deep, frozen copy.
+      // The caller's object is never read again, so later mutation cannot change what runs.
+      const copy = frozenCopy(input);
+      const frozen = (copy.ok ? copy.value : null) as I;
+      const evaluation: ToolEvaluation = copy.ok
+        ? this.evaluator.evaluate(toolName, frozen, { agentId })
+        : {
+            disposition: 'error_blocked',
+            ruleId: null,
+            matchedRuleIds: [],
+            reasonCode: 'input_not_copyable',
+            toolMethod: null,
+            escalateTo: null,
+            latencyMs: 0,
+          };
+      const event = this.toolEvent(toolName, frozen, evaluation, sessionId, agentId);
       this.emit(event);
       this.notify(event, evaluation);
 
-      const denied = (disposition: 'block' | 'error_blocked' | 'escalated') =>
+      const denied = (
+        disposition: 'block' | 'error_blocked' | 'escalated',
+        reasonCode: string = evaluation.reasonCode,
+      ) =>
         new ToolCallDeniedError({
           toolName,
           disposition,
           ruleId: evaluation.ruleId,
           matchedRuleIds: evaluation.matchedRuleIds,
-          reasonCode: evaluation.reasonCode,
+          reasonCode,
           eventId: event.event_id,
         });
 
@@ -102,10 +126,15 @@ export class Governance {
         throw denied(evaluation.disposition);
       }
       if (evaluation.disposition === 'escalated') {
-        const approved = await this.review(event, evaluation, toolName, input, sessionId, agentId);
-        if (!approved) throw denied('escalated');
+        const inputHash = sha256Hex(canonicalJson(frozen ?? null));
+        const result = await this.review(event, evaluation, toolName, frozen, inputHash, {
+          sessionId,
+          agentId,
+        });
+        if (result === 'not_approved') throw denied('escalated');
+        if (result !== 'bound') throw denied('error_blocked', 'approval_binding_failed');
       }
-      return (await executor(input, context)) as Awaited<R>;
+      return (await executor(frozen, context)) as Awaited<R>;
     };
   }
 
@@ -122,7 +151,7 @@ export class Governance {
     for (const block of content as unknown[]) {
       if (!isRecord(block) || block.type !== 'tool_use') continue;
       const toolName = typeof block.name === 'string' ? block.name : '';
-      const evaluation = this.evaluator.evaluate(toolName, block.input);
+      const evaluation = this.evaluator.evaluate(toolName, block.input, { agentId });
       const event = this.toolEvent(toolName, block.input, evaluation, sessionId, agentId);
       this.emit(event);
       this.notify(event, evaluation);
@@ -168,43 +197,69 @@ export class Governance {
 
   // -------------------------------------------------------------------------
 
+  /**
+   * Runs the review flow for one frozen input. Returns `bound` only when the reviewer approved
+   * in time, for this input hash, and a fresh evaluation of the same copy gives the same result.
+   */
   private async review(
     event: AuditEvent,
     evaluation: ToolEvaluation,
     toolName: string,
     input: unknown,
-    sessionId: string | null,
-    agentId: string | null,
-  ): Promise<boolean> {
+    inputHash: string,
+    ids: { sessionId: string | null; agentId: string | null },
+  ): Promise<NonNullable<AuditEvent['binding_result']>> {
     const started = Date.now();
+    const timeoutMs = this.opts.humanReviewTimeoutMs;
+    const deadline =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? started + timeoutMs
+        : null;
     let outcome: NonNullable<AuditEvent['review_outcome']>;
+    let binding: NonNullable<AuditEvent['binding_result']> = 'not_approved';
     const reviewer = this.opts.onHumanReview;
     if (!reviewer) {
       outcome = 'no_reviewer';
     } else {
       try {
-        const decision = await withTimeout(
-          Promise.resolve(
-            reviewer({
-              eventId: event.event_id,
-              ruleId: evaluation.ruleId ?? '',
-              toolName,
-              toolMethod: evaluation.toolMethod,
-              paramNames: event.param_names,
-              input,
-              sessionId,
-              agentId,
-            }),
-          ),
-          this.opts.humanReviewTimeoutMs,
-        );
-        outcome = decision === TIMEOUT ? 'timeout' : decision === 'approve' ? 'approved' : 'denied';
+        const request: HumanReviewRequest = {
+          eventId: event.event_id,
+          ruleId: evaluation.ruleId ?? '',
+          toolName,
+          toolMethod: evaluation.toolMethod,
+          paramNames: event.param_names,
+          input,
+          inputHash,
+          expiresAt: deadline === null ? null : new Date(deadline).toISOString(),
+          policyHash: this.policy.policyHash,
+          reasonCode: evaluation.reasonCode,
+          sessionId: ids.sessionId,
+          agentId: ids.agentId,
+        };
+        const decision = await withTimeout(Promise.resolve(reviewer(request)), timeoutMs);
+        if (decision === TIMEOUT) outcome = 'timeout';
+        else if (deadline !== null && Date.now() > deadline) outcome = 'expired';
+        else {
+          const verdict = readDecision(decision, inputHash);
+          outcome = verdict === 'approve' ? 'approved' : 'denied';
+          if (verdict === 'hash_mismatch') binding = 'hash_mismatch';
+        }
       } catch {
         outcome = 'error';
       }
     }
+    if (outcome === 'approved') {
+      // Re-check the same frozen copy before it runs. Any difference fails closed.
+      const again = this.evaluator.evaluate(toolName, input, { agentId: ids.agentId });
+      const same =
+        sha256Hex(canonicalJson(input ?? null)) === inputHash &&
+        again.disposition === evaluation.disposition &&
+        again.ruleId === evaluation.ruleId &&
+        again.reasonCode === evaluation.reasonCode;
+      binding = same ? 'bound' : 'reevaluation_changed';
+    }
     this.emit({
-      ...this.base('review_resolved', sessionId, agentId),
+      ...this.base('review_resolved', ids.sessionId, ids.agentId),
       related_event_id: event.event_id,
       rule_id: evaluation.ruleId,
       matched_rule_ids: evaluation.matchedRuleIds,
@@ -212,9 +267,11 @@ export class Governance {
       tool_name: event.tool_name,
       tool_method: event.tool_method,
       review_outcome: outcome,
+      binding_result: binding,
+      reason_code: evaluation.reasonCode,
       latency_ms: Date.now() - started,
     });
-    return outcome === 'approved';
+    return binding;
   }
 
   private toolEvent(
@@ -366,6 +423,15 @@ export function policyLoadFailedEvent(
 }
 
 const TIMEOUT = Symbol('timeout');
+
+/** `approve` only for the plain string, or for the object form with the matching hash. */
+function readDecision(d: unknown, inputHash: string): 'approve' | 'deny' | 'hash_mismatch' {
+  if (d === 'approve') return 'approve';
+  if (isRecord(d) && d.decision === 'approve') {
+    return d.inputHash === inputHash ? 'approve' : 'hash_mismatch';
+  }
+  return 'deny';
+}
 
 function withTimeout<T>(p: Promise<T>, ms: number | undefined): Promise<T | typeof TIMEOUT> {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return p;

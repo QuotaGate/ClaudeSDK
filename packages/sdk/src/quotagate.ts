@@ -101,6 +101,10 @@ export class QuotaGate {
       throw err;
     }
 
+    for (const f of policy.lint) {
+      // Field paths and codes only: never values from the policy file.
+      logger(`policy lint (${policy.fileName}): ${f.code} at ${f.field}`);
+    }
     const requestRules = policy.document.request_rules ?? [];
     const policies: Policy[] = requestRules.length
       ? [{ policyId: 'policy_file', name: 'request_rules', scope: 'project', rules: requestRules }]
@@ -216,8 +220,9 @@ export class QuotaGate {
   /**
    * Wraps a tool function so every call is evaluated against the policy file before it runs.
    * `block` / `error_blocked` throw ToolCallDeniedError without running the tool;
-   * `require_human_review` runs only if `onHumanReview` approves. Tools that bypass
-   * guardTool are not enforced. Requires QuotaGate.init().
+   * `require_human_review` runs only if `onHumanReview` approves. The input is deep-copied
+   * and frozen first: the policy, the reviewer and the executor all see that same copy.
+   * Tools that bypass guardTool are not enforced. Requires QuotaGate.init().
    */
   guardTool<I, R>(
     toolName: string,
@@ -232,8 +237,8 @@ export class QuotaGate {
   }
 
   /** Evaluates one tool call without running it or emitting events. Requires QuotaGate.init(). */
-  evaluateToolCall(toolName: string, input: unknown): ToolEvaluation {
-    return this.requireGovernance('evaluateToolCall').evaluate(toolName, input);
+  evaluateToolCall(toolName: string, input: unknown, context?: ToolGuardContext): ToolEvaluation {
+    return this.requireGovernance('evaluateToolCall').evaluate(toolName, input, context);
   }
 
   /** Sends all buffered spans and queued webhooks now. Resolves when delivery settles; never rejects. */
