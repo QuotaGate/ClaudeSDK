@@ -80,6 +80,38 @@ export interface PolicyDocument {
   agents?: Record<string, AgentProfile>;
   /** Existing request-level rules (token_budget, cost_budget, ...), evaluated before Claude calls. */
   request_rules?: PolicyRule[];
+  /** MCP settings: server qualifiers and allowlists, schema drift, connector requests. */
+  mcp?: McpPolicy;
+}
+
+/** One MCP server, keyed by its server name (`[A-Za-z0-9_]`, no `-`, no `__`). */
+export interface McpServerPolicy {
+  /** Company (provider) qualifier, `[a-z0-9]{1,32}`. Policy names become `company-server__tool`. */
+  company?: string;
+  /** Anthropic MCP connector only: the `mcp_servers[].url` must equal this exactly. */
+  url?: string;
+  /** Allowed tool names (unqualified). Omit to allow every tool of this server. */
+  tools?: string[];
+}
+
+export interface McpPolicy {
+  /**
+   * Declared MCP servers. When present, a server that is not listed is not allowed: guarded
+   * calls to it are blocked, and connector requests that name it follow `connector.disposition`.
+   */
+  servers?: Record<string, McpServerPolicy>;
+  /**
+   * What happens to a guarded call to a tool whose schema drifted since it was pinned.
+   * Default `warn`. Tools named by an exact rule are always blocked on drift (fail closed).
+   */
+  schema_drift?: 'warn' | 'block';
+  /** Anthropic MCP connector requests (`mcp_servers` + `mcp_toolset`). */
+  connector?: {
+    /** Disposition for requests that expose servers or tools the policy does not allow. Default `block`. */
+    disposition?: 'warn' | 'block';
+  };
+  /** Replaces DEFAULT_GENERIC_MCP_NAMES for the generic-name lint. */
+  generic_names?: string[];
 }
 
 /** A loaded policy file plus the identifiers recorded on every audit event. */
@@ -98,7 +130,11 @@ export interface LoadedPolicy {
 }
 
 export interface PolicyLintFinding {
-  code: 'high_impact_tool_without_rule' | 'profile_tool_not_declared';
+  code:
+    | 'high_impact_tool_without_rule'
+    | 'profile_tool_not_declared'
+    /** An MCP server or tool name is generic (for example `github`, `fs`) and has no company qualifier. */
+    | 'generic_mcp_name_unqualified';
   /** Policy field the finding refers to, for example `tools.payments`. */
   field: string;
 }
@@ -129,7 +165,17 @@ export type ToolReasonCode =
   /** guardTool: the input could not be copied safely (functions, class instances, cycles). */
   | 'input_not_copyable'
   /** guardTool: the approved action no longer matched at execution time. */
-  | 'approval_binding_failed';
+  | 'approval_binding_failed'
+  /** MCP adapter: the callTool params were missing or malformed. */
+  | 'mcp_params_malformed'
+  /** MCP adapter: the qualified tool name does not fit the policy name rules. */
+  | 'mcp_name_invalid'
+  /** MCP: `mcp.servers` is declared and this server is not listed. */
+  | 'mcp_server_not_allowed'
+  /** MCP: the server's `tools` allowlist does not list this tool. */
+  | 'mcp_tool_not_allowed'
+  /** MCP adapter: the tool's schema changed since it was pinned. */
+  | 'mcp_schema_drift';
 
 export interface ToolEvaluation {
   disposition: ToolDisposition;
@@ -156,7 +202,15 @@ export type AuditEventType =
   | 'request_evaluated'
   | 'tool_call_evaluated'
   | 'review_resolved'
-  | 'webhook_delivery';
+  | 'webhook_delivery'
+  /** A request to the Anthropic MCP connector was evaluated before it was sent. */
+  | 'mcp_connector_evaluated'
+  /** A connector `mcp_tool_use` block was seen in a response (it already ran, unguarded). */
+  | 'mcp_tool_observed'
+  /** An MCP server's tool list was pinned (first complete listTools, or a matching pinned hash). */
+  | 'mcp_schema_pinned'
+  /** An MCP server's tool list or input schemas changed since they were pinned. */
+  | 'mcp_schema_drift';
 
 export interface AuditEvent {
   event_id: string;
@@ -205,6 +259,24 @@ export interface AuditEvent {
   http_status?: number | null;
   /** model_request only. */
   model?: string | null;
+  /** MCP events: server name as configured (never a URL or token). */
+  mcp_server_name?: string | null;
+  /** MCP events: company qualifier of the server, if any. */
+  mcp_company?: string | null;
+  /** mcp_connector_evaluated: names of the request's `mcp_servers` entries. */
+  mcp_server_names?: string[];
+  /** mcp_connector_evaluated: policy names of exposed tools, when the toolset lists them. */
+  mcp_tool_names?: string[];
+  /** MCP tool events: `guarded` (ran through guardMcpClient) or `unguarded` (run by a remote service). */
+  guard_status?: 'guarded' | 'unguarded';
+  /** mcp_tool_observed: status of the matching `mcp_tool_result` block. Never its content. */
+  mcp_result_status?: 'ok' | 'error' | 'none';
+  /** mcp_schema_pinned / mcp_schema_drift: hash of the current tool list. */
+  schema_hash?: string | null;
+  /** mcp_schema_drift: the pinned hash it was compared with. */
+  pinned_schema_hash?: string | null;
+  /** mcp_schema_drift: names of tools added, removed or changed (capped). */
+  drift_tools?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +349,15 @@ export interface ToolCallCheck {
   evaluation: ToolEvaluation;
   /** false for block, error_blocked and escalated: the application must not run the tool. */
   allowed: boolean;
+  /** Block type. `mcp_tool_use` blocks come from the Anthropic MCP connector. */
+  blockType?: 'tool_use' | 'mcp_tool_use';
+  /**
+   * true for `mcp_tool_use`: the remote service already ran the tool. `allowed` only reports
+   * what the policy would have decided; QuotaGate could not stop the call.
+   */
+  unguarded?: boolean;
+  /** `mcp_tool_use` only: the block's `server_name`. */
+  serverName?: string;
 }
 
 /** Options for `QuotaGate.init()` (metadata-only Track B mode). */

@@ -3,13 +3,19 @@ import { RingBuffer, DEFAULT_BUFFER_SIZE } from './buffer.js';
 import { FlushWorker } from './flush-worker.js';
 import { PolicyEngine } from './policy/engine.js';
 import { Tracer } from './span.js';
-import { wrapAnthropic, type AnthropicLike } from './client.js';
+import { wrapAnthropic, type AnthropicLike, type McpHooks } from './client.js';
 import { stderrLogger, type Logger } from './internal/util.js';
 import { SDK_VERSION } from './version.js';
 import { PolicyFileError } from './governance/errors.js';
 import { loadPolicyFile, parsePolicySource } from './governance/schema.js';
 import { Governance, emitTo, policyLoadFailedEvent } from './governance/runtime.js';
 import { WebhookDispatcher, validateWebhookOptions } from './governance/webhook.js';
+import { McpStreamTracker } from './governance/mcp.js';
+import {
+  guardMcpClient,
+  type GuardMcpClientOptions,
+  type McpClientLike,
+} from './governance/mcp-adapter.js';
 import type {
   LoadedPolicy,
   QuotaGateInitOptions,
@@ -199,7 +205,51 @@ export class QuotaGate {
    * the client passed in; remove the wrap() call and application code is unchanged.
    */
   wrap<T extends AnthropicLike>(anthropic: T): T {
-    return wrapAnthropic(anthropic, this.tracer);
+    return wrapAnthropic(anthropic, this.tracer, this.governance ? this.mcpHooks() : undefined);
+  }
+
+  /**
+   * Wraps an MCP client so every `callTool` goes through the same fail-closed decision path
+   * as guardTool: `block` and `error_blocked` throw ToolCallDeniedError, reviews bind to the
+   * frozen input. The policy name of a tool is `server__tool`, or `company-server__tool`
+   * with a company qualifier. `listTools` results are pinned and checked for drift.
+   * QuotaGate never runs the tool itself: the wrapped client does. Requires QuotaGate.init().
+   */
+  guardMcpClient<T extends McpClientLike>(client: T, options: GuardMcpClientOptions): T {
+    return guardMcpClient(this.requireGovernance('guardMcpClient'), client, options);
+  }
+
+  /** MCP connector hooks for wrap(). They no-op without governance (non-init instances). */
+  private mcpHooks(): McpHooks {
+    const ids = (ctx: { traceId?: string; agentId?: string } | undefined) => ({
+      sessionId: ctx?.traceId ?? null,
+      agentId: ctx?.agentId ?? null,
+    });
+    const safe = (fn: () => void) => {
+      try {
+        fn();
+      } catch {
+        // Observation must never affect the caller.
+      }
+    };
+    return {
+      checkRequest: (params, ctx) => {
+        const r = this.governance?.checkConnectorRequest(params, ids(ctx));
+        return r ? { active: true, blocked: r.error } : { active: false, blocked: null };
+      },
+      observeMessage: (message, ctx) =>
+        safe(() => this.governance?.observeMcpResponse(message, ids(ctx))),
+      observeStream: (ctx) => {
+        const tracker = new McpStreamTracker();
+        return {
+          event: (e) => safe(() => tracker.add(e)),
+          end: () =>
+            safe(() => {
+              if (tracker.size > 0) this.governance?.observeMcpResponse(tracker.finish(), ids(ctx));
+            }),
+        };
+      },
+    };
   }
 
   /** Policy identifiers when created with QuotaGate.init(); undefined otherwise. */

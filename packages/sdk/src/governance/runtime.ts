@@ -1,8 +1,16 @@
 import type { PolicyCheck, Span } from '../types.js';
 import { isRecord, isThenable, type Logger } from '../internal/util.js';
 import { SDK_VERSION } from '../version.js';
+import { PolicyViolationError } from '../policy/errors.js';
 import { ToolCallDeniedError } from './errors.js';
-import { ToolPolicyEvaluator } from './evaluator.js';
+import { DISPOSITION_RANK, ToolPolicyEvaluator } from './evaluator.js';
+import {
+  evaluateConnectorRequest,
+  isValidPolicyToolName,
+  mcpToolName,
+  mcpToolUses,
+  type ConnectorEvaluation,
+} from './mcp.js';
 import { canonicalJson, hmacSha256Hex, sha256Hex, uuidv7 } from './hash.js';
 import { frozenCopy } from './freeze.js';
 import type {
@@ -12,8 +20,10 @@ import type {
   LoadedPolicy,
   PolicyChangeContext,
   ToolCallCheck,
+  McpServerPolicy,
   ToolEvaluation,
   ToolGuardContext,
+  ToolReasonCode,
 } from './types.js';
 import type { DeliveryResult, ViolationPayload, WebhookDispatcher } from './webhook.js';
 
@@ -34,6 +44,26 @@ export interface GovernanceOptions {
   logger: Logger;
 }
 
+/** An extra, stricter outcome merged into a policy evaluation (MCP allowlists, drift). */
+export interface EvaluationOverlay {
+  disposition: 'warn' | 'block' | 'error_blocked';
+  reasonCode: ToolReasonCode;
+}
+
+/** Internal options for guarded execution (used by the MCP adapter). */
+export interface GuardInternalOptions {
+  /** Re-read on every evaluation, including the re-check after a review. */
+  overlay?: () => EvaluationOverlay | null;
+  /** Metadata-only fields added to the tool_call_evaluated event. */
+  eventExtra?: Partial<AuditEvent>;
+}
+
+/** Ids recorded on audit events for a model request. */
+export interface RequestIds {
+  sessionId?: string | null;
+  agentId?: string | null;
+}
+
 /** Tool-call governance, audit events and webhook fan-out for a QuotaGate instance. */
 export class Governance {
   readonly policy: LoadedPolicy;
@@ -51,6 +81,10 @@ export class Governance {
 
   get webhook(): WebhookDispatcher | undefined {
     return this.opts.webhook;
+  }
+
+  get logger(): Logger {
+    return this.opts.logger;
   }
 
   /** Receives webhook delivery outcomes and records them as audit events. */
@@ -83,6 +117,15 @@ export class Governance {
     toolName: string,
     executor: (input: I, context?: ToolGuardContext) => R | Promise<R>,
   ): (input: I, context?: ToolGuardContext) => Promise<Awaited<R>> {
+    return this.guardInternal(toolName, executor);
+  }
+
+  /** guardTool with optional overlay and extra event fields. Same fail-closed path. */
+  guardInternal<I, R>(
+    toolName: string,
+    executor: (input: I, context?: ToolGuardContext) => R | Promise<R>,
+    internal: GuardInternalOptions = {},
+  ): (input: I, context?: ToolGuardContext) => Promise<Awaited<R>> {
     if (typeof toolName !== 'string' || !toolName)
       throw new TypeError('guardTool: toolName is required');
     if (typeof executor !== 'function')
@@ -94,8 +137,10 @@ export class Governance {
       // The caller's object is never read again, so later mutation cannot change what runs.
       const copy = frozenCopy(input);
       const frozen = (copy.ok ? copy.value : null) as I;
+      const evaluate = (): ToolEvaluation =>
+        withOverlay(this.evaluator.evaluate(toolName, frozen, { agentId }), internal.overlay?.());
       const evaluation: ToolEvaluation = copy.ok
-        ? this.evaluator.evaluate(toolName, frozen, { agentId })
+        ? evaluate()
         : {
             disposition: 'error_blocked',
             ruleId: null,
@@ -105,7 +150,10 @@ export class Governance {
             escalateTo: null,
             latencyMs: 0,
           };
-      const event = this.toolEvent(toolName, frozen, evaluation, sessionId, agentId);
+      const event = {
+        ...this.toolEvent(toolName, frozen, evaluation, sessionId, agentId),
+        ...internal.eventExtra,
+      };
       this.emit(event);
       this.notify(event, evaluation);
 
@@ -127,7 +175,7 @@ export class Governance {
       }
       if (evaluation.disposition === 'escalated') {
         const inputHash = sha256Hex(canonicalJson(frozen ?? null));
-        const result = await this.review(event, evaluation, toolName, frozen, inputHash, {
+        const result = await this.review(event, evaluation, toolName, frozen, inputHash, evaluate, {
           sessionId,
           agentId,
         });
@@ -148,7 +196,34 @@ export class Governance {
     const sessionId = clip(context.sessionId, MAX_ID_LENGTH);
     const agentId = clip(context.agentId, MAX_ID_LENGTH) ?? this.opts.agentId ?? null;
     const out: ToolCallCheck[] = [];
+    const mcpResults = new Map(mcpToolUses(message).map((u) => [u.id, u]));
     for (const block of content as unknown[]) {
+      if (isRecord(block) && block.type === 'mcp_tool_use') {
+        // Advisory only: the connector already ran this tool on the remote server.
+        const id = typeof block.id === 'string' ? block.id : '';
+        const server = typeof block.server_name === 'string' ? block.server_name : '';
+        const tool = typeof block.name === 'string' ? block.name : '';
+        const { policyName, evaluation } = this.evaluateMcp(server, tool, block.input, agentId);
+        const event: AuditEvent = {
+          ...this.toolEvent(policyName, block.input, evaluation, sessionId, agentId),
+          ...this.mcpFields(server),
+          guard_status: 'unguarded',
+          mcp_result_status: mcpResults.get(id)?.result ?? 'none',
+        };
+        this.emit(event);
+        this.notify(event, evaluation);
+        out.push({
+          toolUseId: id,
+          toolName: policyName,
+          eventId: event.event_id,
+          evaluation,
+          allowed: evaluation.disposition === 'pass' || evaluation.disposition === 'warn',
+          blockType: 'mcp_tool_use',
+          unguarded: true,
+          serverName: server,
+        });
+        continue;
+      }
       if (!isRecord(block) || block.type !== 'tool_use') continue;
       const toolName = typeof block.name === 'string' ? block.name : '';
       const evaluation = this.evaluator.evaluate(toolName, block.input, { agentId });
@@ -161,9 +236,187 @@ export class Governance {
         eventId: event.event_id,
         evaluation,
         allowed: evaluation.disposition === 'pass' || evaluation.disposition === 'warn',
+        blockType: 'tool_use',
       });
     }
     return out;
+  }
+
+  // -------------------------------------------------------------------------
+  // MCP (MCP-2, MCP-3, MCP-4)
+
+  /** The policy entry of an MCP server, if `mcp.servers` lists it. */
+  mcpServerPolicy(server: string): McpServerPolicy | undefined {
+    const servers = this.policy.document.mcp?.servers;
+    return servers && Object.prototype.hasOwnProperty.call(servers, server)
+      ? servers[server]
+      : undefined;
+  }
+
+  /** True when a rule names this tool exactly (not through `*`). */
+  hasExactRule(toolName: string): boolean {
+    return this.policy.document.rules.some((r) =>
+      r.action_patterns.some((p) => p.tool === toolName),
+    );
+  }
+
+  /** Allowlist and name checks for an MCP tool. Null when nothing applies. */
+  mcpOverlay(server: string, tool: string, policyName: string): EvaluationOverlay | null {
+    if (!isValidPolicyToolName(policyName) || !tool) {
+      return { disposition: 'error_blocked', reasonCode: 'mcp_name_invalid' };
+    }
+    const mcp = this.policy.document.mcp;
+    const entry = this.mcpServerPolicy(server);
+    if (mcp?.servers && !entry)
+      return { disposition: 'block', reasonCode: 'mcp_server_not_allowed' };
+    if (entry?.tools && !entry.tools.includes(tool)) {
+      return { disposition: 'block', reasonCode: 'mcp_tool_not_allowed' };
+    }
+    return null;
+  }
+
+  /** Evaluates an MCP tool call by its policy name, plus MCP allowlists. Emits nothing. */
+  evaluateMcp(
+    server: string,
+    tool: string,
+    input: unknown,
+    agentId: string | null,
+    company: string | null = this.mcpServerPolicy(server)?.company ?? null,
+  ): { policyName: string; evaluation: ToolEvaluation } {
+    const policyName = mcpToolName(server, tool, company);
+    const evaluation = withOverlay(
+      this.evaluator.evaluate(policyName, input, { agentId }),
+      this.mcpOverlay(server, tool, policyName),
+    );
+    return { policyName, evaluation };
+  }
+
+  /**
+   * Evaluates an Anthropic MCP connector request before it is sent. Returns null when the
+   * request does not use the connector. Emits mcp_connector_evaluated. Never reads
+   * `authorization_token` and never changes the request.
+   */
+  checkConnectorRequest(
+    params: unknown,
+    ids: RequestIds = {},
+  ): { evaluation: ConnectorEvaluation; error: PolicyViolationError | null } | null {
+    let evaluation: ConnectorEvaluation | null;
+    try {
+      evaluation = evaluateConnectorRequest(params, this.policy.document);
+    } catch {
+      evaluation = {
+        disposition: 'block',
+        reasonCode: 'mcp_evaluator_error',
+        ruleId: null,
+        matchedRuleIds: [],
+        serverNames: [],
+        toolNames: [],
+      };
+    }
+    if (!evaluation) return null;
+    const event: AuditEvent = {
+      ...this.base(
+        'mcp_connector_evaluated',
+        clip(ids.sessionId, MAX_ID_LENGTH),
+        clip(ids.agentId, MAX_ID_LENGTH) ?? this.opts.agentId ?? null,
+      ),
+      rule_id: evaluation.ruleId,
+      matched_rule_ids: evaluation.matchedRuleIds,
+      action_type: 'model_request',
+      action_summary: `MCP connector request with servers [${evaluation.serverNames.join(', ')}]`,
+      disposition: evaluation.disposition,
+      reason_code: evaluation.reasonCode,
+      mcp_server_names: evaluation.serverNames,
+      mcp_tool_names: evaluation.toolNames,
+      guard_status: 'unguarded',
+    };
+    this.emit(event);
+    if (evaluation.disposition !== 'pass' && this.opts.webhook) {
+      this.opts.webhook.enqueue(this.payload(event, null));
+    }
+    const error =
+      evaluation.disposition === 'block'
+        ? new PolicyViolationError({
+            policyId: 'policy_file',
+            ruleName: evaluation.ruleId ?? 'mcp_connector',
+            ruleType: 'mcp_connector',
+            reason: `MCP connector request blocked (${evaluation.reasonCode})`,
+          })
+        : null;
+    return { evaluation, error };
+  }
+
+  /** Emits one metadata-only mcp_tool_observed event per connector `mcp_tool_use` block. */
+  observeMcpResponse(message: unknown, ids: RequestIds = {}): void {
+    const sessionId = clip(ids.sessionId, MAX_ID_LENGTH);
+    const agentId = clip(ids.agentId, MAX_ID_LENGTH) ?? this.opts.agentId ?? null;
+    for (const use of mcpToolUses(message)) {
+      const { policyName, evaluation } = this.evaluateMcp(
+        use.serverName,
+        use.name,
+        use.input,
+        agentId,
+      );
+      const event: AuditEvent = {
+        ...this.toolEvent(policyName, use.input, evaluation, sessionId, agentId),
+        ...this.mcpFields(use.serverName),
+        event_type: 'mcp_tool_observed',
+        guard_status: 'unguarded',
+        mcp_result_status: use.result,
+      };
+      this.emit(event);
+      this.notify(event, evaluation);
+    }
+  }
+
+  /** Emits mcp_schema_pinned / mcp_schema_drift for the MCP adapter. */
+  mcpSchemaEvent(
+    type: 'mcp_schema_pinned' | 'mcp_schema_drift',
+    fields: {
+      server: string;
+      company: string | null;
+      schemaHash: string;
+      pinnedSchemaHash: string | null;
+      driftTools: string[];
+      disposition: 'pass' | 'warn' | 'block';
+      sessionId?: string | null;
+      agentId?: string | null;
+    },
+  ): void {
+    const server = clip(fields.server, MAX_NAME_LENGTH);
+    const event: AuditEvent = {
+      ...this.base(
+        type,
+        clip(fields.sessionId, MAX_ID_LENGTH),
+        clip(fields.agentId, MAX_ID_LENGTH) ?? this.opts.agentId ?? null,
+      ),
+      action_type: 'tool_call',
+      action_summary:
+        type === 'mcp_schema_drift'
+          ? `MCP server ${server ?? ''} tool list changed (${fields.driftTools.length} tools)`
+          : `MCP server ${server ?? ''} tool list pinned`,
+      disposition: fields.disposition,
+      reason_code: type === 'mcp_schema_drift' ? 'mcp_schema_drift' : 'mcp_schema_pinned',
+      mcp_server_name: server,
+      mcp_company: clip(fields.company, MAX_NAME_LENGTH),
+      schema_hash: fields.schemaHash,
+      pinned_schema_hash: fields.pinnedSchemaHash,
+      drift_tools: fields.driftTools
+        .slice(0, MAX_PARAM_NAMES)
+        .map((t) => t.slice(0, MAX_NAME_LENGTH)),
+      guard_status: 'guarded',
+    };
+    this.emit(event);
+    if (fields.disposition !== 'pass' && this.opts.webhook) {
+      this.opts.webhook.enqueue(this.payload(event, null));
+    }
+  }
+
+  private mcpFields(server: string): Partial<AuditEvent> {
+    return {
+      mcp_server_name: clip(server, MAX_NAME_LENGTH),
+      mcp_company: clip(this.mcpServerPolicy(server)?.company, MAX_NAME_LENGTH),
+    };
   }
 
   /** Derives a metadata-only request_evaluated event from a finished span. */
@@ -207,6 +460,7 @@ export class Governance {
     toolName: string,
     input: unknown,
     inputHash: string,
+    reevaluate: () => ToolEvaluation,
     ids: { sessionId: string | null; agentId: string | null },
   ): Promise<NonNullable<AuditEvent['binding_result']>> {
     const started = Date.now();
@@ -250,7 +504,7 @@ export class Governance {
     }
     if (outcome === 'approved') {
       // Re-check the same frozen copy before it runs. Any difference fails closed.
-      const again = this.evaluator.evaluate(toolName, input, { agentId: ids.agentId });
+      const again = reevaluate();
       const same =
         sha256Hex(canonicalJson(input ?? null)) === inputHash &&
         again.disposition === evaluation.disposition &&
@@ -423,6 +677,18 @@ export function policyLoadFailedEvent(
 }
 
 const TIMEOUT = Symbol('timeout');
+
+/** Merges an overlay into an evaluation when the overlay is stricter. */
+function withOverlay(e: ToolEvaluation, o: EvaluationOverlay | null | undefined): ToolEvaluation {
+  if (!o || DISPOSITION_RANK[o.disposition] <= DISPOSITION_RANK[e.disposition]) return e;
+  return {
+    ...e,
+    disposition: o.disposition,
+    reasonCode: o.reasonCode,
+    ruleId: null,
+    escalateTo: null,
+  };
+}
 
 /** `approve` only for the plain string, or for the object form with the matching hash. */
 function readDecision(d: unknown, inputHash: string): 'approve' | 'deny' | 'hash_mismatch' {

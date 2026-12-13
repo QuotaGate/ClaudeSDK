@@ -4,7 +4,24 @@ export { PolicyViolationError } from './policy/errors.js';
 export { QuotaGateClient, type AnthropicLike } from './client.js';
 export { SDK_VERSION } from './version.js';
 export { PolicyFileError, ToolCallDeniedError } from './governance/errors.js';
-export { loadPolicyFile, parsePolicySource } from './governance/schema.js';
+export { lintPolicy, loadPolicyFile, parsePolicySource } from './governance/schema.js';
+export {
+  DEFAULT_GENERIC_MCP_NAMES,
+  hashMcpToolList,
+  isGenericMcpName,
+  lintMcpNames,
+  mcpToolName,
+  parseMcpToolName,
+  type ConnectorEvaluation,
+  type ConnectorReasonCode,
+  type McpToolListHash,
+  type ParsedMcpToolName,
+} from './governance/mcp.js';
+export type {
+  GuardMcpClientOptions,
+  McpCallToolParams,
+  McpClientLike,
+} from './governance/mcp-adapter.js';
 export { signWebhook, type ViolationPayload } from './governance/webhook.js';
 export type {
   ActionPattern,
@@ -15,6 +32,8 @@ export type {
   HumanReviewDecision,
   HumanReviewRequest,
   LoadedPolicy,
+  McpPolicy,
+  McpServerPolicy,
   ParamCondition,
   PolicyChangeContext,
   PolicyDocument,
