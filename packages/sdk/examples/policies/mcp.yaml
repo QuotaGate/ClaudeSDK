@@ -1,0 +1,36 @@
+# QuotaGate example policy — MCP tools (guardMcpClient and the Anthropic MCP connector).
+# Illustrative only: adapt server names, URLs and tools to your own setup.
+# Not legal or compliance advice.
+version: '1.0.0'
+default_disposition: block
+tools:
+  acme-github__create_issue:
+  acme-github__list_issues:
+  crm__get_account:
+  crm__close_account:
+rules:
+  - id: no_repo_delete
+    description: 'Agent may not delete repositories.'
+    action_patterns:
+      - type: tool_call
+        tool: acme-github__delete_repo
+    disposition: block
+
+  - id: account_closure_review
+    description: 'Closing a CRM account needs human approval.'
+    action_patterns:
+      - type: tool_call
+        tool: crm__close_account
+    disposition: require_human_review
+
+mcp:
+  servers:
+    github:
+      company: acme
+      url: https://mcp.example.com/github
+      tools: [create_issue, list_issues]
+    crm:
+      tools: [get_account, close_account]
+  schema_drift: warn
+  connector:
+    disposition: block

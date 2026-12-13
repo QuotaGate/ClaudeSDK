@@ -1,7 +1,8 @@
 # QuotaGate governance (Track B, pre-release)
 
 This guide covers policy files, tool-call guards, audit events and violation webhooks in
-`@quotagate/sdk`. The features are unreleased and live on a review branch.
+`@quotagate/sdk`. The features are unreleased and live on a review branch. For MCP
+clients and the Anthropic MCP connector, see [mcp.md](./mcp.md).
 
 ## Limitations
 

@@ -10,7 +10,7 @@ export class PolicyViolationError extends Error {
   override readonly name = 'PolicyViolationError';
   readonly policyId: string;
   readonly ruleName: string;
-  readonly ruleType: PolicyRuleType | 'policy_engine_error';
+  readonly ruleType: PolicyRuleType | 'policy_engine_error' | 'mcp_connector';
   readonly reason: string;
   /** Every check evaluated before (and including) the blocking rule. */
   readonly policyChecks: PolicyCheck[];
@@ -18,7 +18,7 @@ export class PolicyViolationError extends Error {
   constructor(init: {
     policyId: string;
     ruleName: string;
-    ruleType: PolicyRuleType | 'policy_engine_error';
+    ruleType: PolicyRuleType | 'policy_engine_error' | 'mcp_connector';
     reason: string;
     policyChecks?: PolicyCheck[];
   }) {

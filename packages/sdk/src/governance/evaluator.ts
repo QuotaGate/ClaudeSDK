@@ -26,13 +26,15 @@ export interface EvaluateContext {
 
 type Match = 'match' | 'no_match' | 'unevaluable';
 
-const RANK: Record<ToolDisposition, number> = {
+/** Strictness order used when outcomes are combined. */
+export const DISPOSITION_RANK: Readonly<Record<ToolDisposition, number>> = {
   pass: 0,
   warn: 1,
   escalated: 2,
   error_blocked: 3,
   block: 4,
 };
+const RANK = DISPOSITION_RANK;
 
 const MISSING = Symbol('missing');
 

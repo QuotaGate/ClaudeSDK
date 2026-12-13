@@ -11,6 +11,20 @@ export interface AnthropicLike {
 type AnyFn = (...args: unknown[]) => unknown;
 
 /**
+ * MCP connector hooks (MCP-4), supplied by QuotaGate.init() instances. They only read the
+ * request and the response; they never change either. They must not throw.
+ */
+export interface McpHooks {
+  /** `active` is false when the request does not use the connector. */
+  checkRequest(
+    params: unknown,
+    ctx: QuotaGateContext | undefined,
+  ): { active: boolean; blocked: Error | null };
+  observeMessage(message: unknown, ctx: QuotaGateContext | undefined): void;
+  observeStream(ctx: QuotaGateContext | undefined): { event(e: unknown): void; end(): void };
+}
+
+/**
  * Proxy client around a real Anthropic instance. `messages.create()`, `messages.stream()`
  * and `messages.parse()` keep the exact Anthropic signatures and return values; params
  * are passed through unchanged (only the `quotagate` request option is removed).
@@ -22,17 +36,33 @@ export class QuotaGateClient<T extends AnthropicLike> {
   constructor(
     readonly anthropic: T,
     tracer?: Tracer,
+    mcp?: McpHooks,
   ) {
-    this.messages = wrapMessages(anthropic.messages, tracer) as T['messages'];
+    this.messages = wrapMessages(anthropic.messages, tracer, mcp) as T['messages'];
   }
 }
 
-/** Returns a Proxy of `anthropic` whose `messages` resource is instrumented. Typed as T. */
-export function wrapAnthropic<T extends AnthropicLike>(anthropic: T, tracer: Tracer): T {
-  const client = new QuotaGateClient(anthropic, tracer);
+/**
+ * Returns a Proxy of `anthropic` whose `messages` resource is instrumented. Typed as T.
+ * With MCP hooks, `beta.messages` is also wrapped, for MCP connector checks only (no spans
+ * and no request rules there, as before).
+ */
+export function wrapAnthropic<T extends AnthropicLike>(
+  anthropic: T,
+  tracer: Tracer,
+  mcp?: McpHooks,
+): T {
+  const client = new QuotaGateClient(anthropic, tracer, mcp);
+  let beta: { source: object; proxy: object } | undefined;
   return new Proxy(anthropic, {
     get(target, prop) {
       if (prop === 'messages') return client.messages;
+      if (prop === 'beta' && mcp) {
+        const source: unknown = Reflect.get(target, prop);
+        if (!isRecord(source) || !isRecord(source.messages)) return source;
+        if (beta?.source !== source) beta = { source, proxy: wrapBeta(source, mcp) };
+        return beta.proxy;
+      }
       const value: unknown = Reflect.get(target, prop);
       // Bind methods to the real instance so private class fields keep working.
       return typeof value === 'function' ? (value as AnyFn).bind(target) : value;
@@ -40,12 +70,24 @@ export function wrapAnthropic<T extends AnthropicLike>(anthropic: T, tracer: Tra
   });
 }
 
-function wrapMessages(messages: object, tracer: Tracer | undefined): object {
+/** `beta` resource proxy whose `messages` runs MCP connector checks only. */
+function wrapBeta(beta: Record<string, unknown>, mcp: McpHooks): object {
+  const messages = wrapMessages(beta.messages as object, undefined, mcp);
+  return new Proxy(beta, {
+    get(target, prop) {
+      if (prop === 'messages') return messages;
+      const value: unknown = Reflect.get(target, prop);
+      return typeof value === 'function' ? (value as AnyFn).bind(target) : value;
+    },
+  });
+}
+
+function wrapMessages(messages: object, tracer: Tracer | undefined, mcp?: McpHooks): object {
   const real = messages as Record<string | symbol, unknown>;
   const instrumented: Record<string, AnyFn> = {
-    create: (params, options) => instrumentCall(real, 'create', params, options, tracer),
-    parse: (params, options) => instrumentCall(real, 'parse', params, options, tracer),
-    stream: (params, options) => instrumentMessageStream(real, params, options, tracer),
+    create: (params, options) => instrumentCall(real, 'create', params, options, tracer, mcp),
+    parse: (params, options) => instrumentCall(real, 'parse', params, options, tracer, mcp),
+    stream: (params, options) => instrumentMessageStream(real, params, options, tracer, mcp),
   };
   return new Proxy(messages, {
     get(target, prop) {
@@ -88,8 +130,11 @@ function instrumentCall(
   params: unknown,
   options: unknown,
   tracer: Tracer | undefined,
+  mcp?: McpHooks,
 ): unknown {
   const { ctx, args } = splitOptions(options);
+  const gate = mcpGate(mcp, params, ctx);
+  if (gate.blocked) return Promise.reject(gate.blocked);
   const streamed = isRecord(params) && params.stream === true;
   const { handle, blocked } = begin(tracer, params, ctx, streamed);
   if (blocked) return Promise.reject(blocked);
@@ -114,7 +159,37 @@ function instrumentCall(
   } else if (handle) {
     handle.complete(result);
   }
+  if (mcp && gate.active) {
+    const observe = (value: unknown) => {
+      if (streamed) observeAsyncIterable(value, mcp.observeStream(ctx));
+      else mcp.observeMessage(value, ctx);
+    };
+    if (isThenable(result)) result.then(observe, () => undefined);
+    else observe(result);
+  }
   return result;
+}
+
+/** Runs the MCP connector check. A hook failure on an MCP request fails closed. */
+function mcpGate(
+  mcp: McpHooks | undefined,
+  params: unknown,
+  ctx: QuotaGateContext | undefined,
+): { active: boolean; blocked: Error | null } {
+  if (!mcp) return { active: false, blocked: null };
+  try {
+    return mcp.checkRequest(params, ctx);
+  } catch {
+    return {
+      active: true,
+      blocked: new PolicyViolationError({
+        policyId: 'policy_file',
+        ruleName: 'mcp_connector',
+        ruleType: 'mcp_connector',
+        reason: 'MCP connector request blocked (mcp_evaluator_error)',
+      }),
+    };
+  }
 }
 
 /** messages.stream(): returns the real MessageStream; capture via its events. */
@@ -123,8 +198,11 @@ function instrumentMessageStream(
   params: unknown,
   options: unknown,
   tracer: Tracer | undefined,
+  mcp?: McpHooks,
 ): unknown {
   const { ctx, args } = splitOptions(options);
+  const gate = mcpGate(mcp, params, ctx);
+  if (gate.blocked) throw gate.blocked;
   const { handle, blocked } = begin(tracer, params, ctx, true);
   if (blocked) throw blocked; // messages.stream() is synchronous in the Anthropic SDK
 
@@ -134,6 +212,14 @@ function instrumentMessageStream(
   } catch (err) {
     handle?.fail(err);
     throw err;
+  }
+  if (mcp && gate.active) {
+    const em = stream as { on?: (event: string, fn: AnyFn) => unknown };
+    if (typeof em?.on === 'function') {
+      em.on('finalMessage', (message: unknown) => mcp.observeMessage(message, ctx));
+    } else {
+      observeAsyncIterable(stream, mcp.observeStream(ctx));
+    }
   }
   if (!handle) return stream;
 
@@ -198,5 +284,62 @@ function instrumentAsyncIterable(stream: unknown, handle: SpanHandle): void {
   } catch {
     // Frozen/non-configurable stream: leave it untouched; the span is recorded without usage.
     handle.endStream('stream could not be instrumented');
+  }
+}
+
+/** Observes raw stream events in place for MCP blocks; chunks pass through unchanged. */
+function observeAsyncIterable(
+  stream: unknown,
+  observer: { event(e: unknown): void; end(): void },
+): void {
+  const iterable = stream as Record<symbol, unknown> | null;
+  const original = iterable?.[Symbol.asyncIterator];
+  if (typeof original !== 'function') return;
+  let ended = false;
+  const end = () => {
+    if (ended) return;
+    ended = true;
+    observer.end();
+  };
+  try {
+    Object.defineProperty(iterable, Symbol.asyncIterator, {
+      configurable: true,
+      writable: true,
+      value: function observedIterator(this: unknown) {
+        const it = (original as AnyFn).call(iterable) as AsyncIterator<unknown>;
+        const wrapped: AsyncIterableIterator<unknown> = {
+          async next(...a: [] | [unknown]) {
+            let r: IteratorResult<unknown>;
+            try {
+              r = await it.next(...a);
+            } catch (err) {
+              end();
+              throw err;
+            }
+            if (r.done) end();
+            else {
+              observer.event(r.value);
+              if (isRecord(r.value) && r.value.type === 'message_stop') end();
+            }
+            return r;
+          },
+          async return(value?: unknown) {
+            end();
+            return it.return ? it.return(value) : { done: true, value };
+          },
+          async throw(err?: unknown) {
+            end();
+            if (it.throw) return it.throw(err);
+            throw err;
+          },
+          [Symbol.asyncIterator]() {
+            return wrapped;
+          },
+        };
+        return wrapped;
+      },
+    });
+  } catch {
+    // Frozen stream: leave it untouched.
   }
 }

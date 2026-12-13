@@ -5,11 +5,14 @@ import type { PolicyRule, PolicyRuleType } from '../types.js';
 import { isRecord } from '../internal/util.js';
 import { PolicyFileError } from './errors.js';
 import { canonicalJson, sha256Hex } from './hash.js';
+import { isValidMcpCompany, isValidMcpServerName, lintPolicyMcpNames } from './mcp.js';
 import type {
   ActionPattern,
   AgentProfile,
   DefaultDisposition,
   LoadedPolicy,
+  McpPolicy,
+  McpServerPolicy,
   ParamCondition,
   PolicyDocument,
   PolicyLintFinding,
@@ -148,8 +151,15 @@ export function parsePolicySource(
   };
 }
 
-/** Load-time checks that do not stop the policy from loading (WP2). */
-export function lintPolicy(doc: PolicyDocument): PolicyLintFinding[] {
+/**
+ * Load-time checks that do not stop the policy from loading (WP2, M5).
+ * `genericNames` overrides the generic MCP name list (default: `mcp.generic_names`, else
+ * DEFAULT_GENERIC_MCP_NAMES).
+ */
+export function lintPolicy(
+  doc: PolicyDocument,
+  opts: { genericNames?: readonly string[] } = {},
+): PolicyLintFinding[] {
   const out: PolicyLintFinding[] = [];
   const ruled = new Set<string>();
   for (const rule of doc.rules) for (const p of rule.action_patterns) ruled.add(p.tool);
@@ -173,6 +183,7 @@ export function lintPolicy(doc: PolicyDocument): PolicyLintFinding[] {
       });
     }
   }
+  out.push(...lintPolicyMcpNames(doc, opts.genericNames));
   return out;
 }
 
@@ -193,7 +204,7 @@ class Validator {
     const root = this.object(
       raw,
       [],
-      ['version', 'rules', 'request_rules', 'default_disposition', 'tools', 'agents'],
+      ['version', 'rules', 'request_rules', 'default_disposition', 'tools', 'agents', 'mcp'],
     );
     const version = root.version;
     if (typeof version !== 'string' && typeof version !== 'number') {
@@ -240,6 +251,75 @@ class Validator {
     }
     if (root.tools !== undefined) out.tools = this.tools(root.tools);
     if (root.agents !== undefined) out.agents = this.agents(root.agents);
+    if (root.mcp !== undefined) out.mcp = this.mcp(root.mcp);
+    return out;
+  }
+
+  private mcp(raw: unknown): McpPolicy {
+    const m = this.object(raw, ['mcp'], ['servers', 'schema_drift', 'connector', 'generic_names']);
+    const out: McpPolicy = {};
+    if (m.servers !== undefined) {
+      const map = this.object(m.servers, ['mcp', 'servers'], null);
+      const servers = Object.create(null) as Record<string, McpServerPolicy>;
+      for (const name of Object.keys(map)) {
+        const path: Path = ['mcp', 'servers', name];
+        if (!isValidMcpServerName(name) || FORBIDDEN_SEGMENTS.has(name)) {
+          this.fail(
+            path,
+            'invalid_mcp_server_name',
+            'server name must be letters, digits and single "_" (no "-", no "__", max 64)',
+            true,
+          );
+        }
+        const e =
+          map[name] === null ? {} : this.object(map[name], path, ['company', 'url', 'tools']);
+        const entry: McpServerPolicy = {};
+        if (e.company !== undefined) {
+          if (!isValidMcpCompany(e.company)) {
+            this.fail([...path, 'company'], 'invalid_value', 'company must match [a-z0-9]{1,32}');
+          }
+          entry.company = e.company;
+        }
+        if (e.url !== undefined) {
+          if (typeof e.url !== 'string' || !e.url.startsWith('https://') || e.url.length > 2048) {
+            this.fail([...path, 'url'], 'invalid_value', 'url must be an https:// URL');
+          }
+          entry.url = e.url;
+        }
+        if (e.tools !== undefined) {
+          const t = e.tools;
+          if (!Array.isArray(t) || !t.every((x) => typeof x === 'string' && TOOL_NAME.test(x))) {
+            this.fail([...path, 'tools'], 'invalid_type', 'must be a list of tool names');
+          }
+          entry.tools = [...new Set(t as string[])];
+        }
+        servers[name] = entry;
+      }
+      out.servers = servers;
+    }
+    if (m.schema_drift !== undefined) {
+      if (m.schema_drift !== 'warn' && m.schema_drift !== 'block') {
+        this.fail(['mcp', 'schema_drift'], 'invalid_value', 'must be warn or block');
+      }
+      out.schema_drift = m.schema_drift;
+    }
+    if (m.connector !== undefined) {
+      const c = this.object(m.connector, ['mcp', 'connector'], ['disposition']);
+      out.connector = {};
+      if (c.disposition !== undefined) {
+        if (c.disposition !== 'warn' && c.disposition !== 'block') {
+          this.fail(['mcp', 'connector', 'disposition'], 'invalid_value', 'must be warn or block');
+        }
+        out.connector.disposition = c.disposition;
+      }
+    }
+    if (m.generic_names !== undefined) {
+      const g = m.generic_names;
+      if (!Array.isArray(g) || !g.every((x) => typeof x === 'string' && x.length > 0)) {
+        this.fail(['mcp', 'generic_names'], 'invalid_type', 'must be a list of names');
+      }
+      out.generic_names = [...new Set((g as string[]).map((x) => x.toLowerCase()))];
+    }
     return out;
   }
 
